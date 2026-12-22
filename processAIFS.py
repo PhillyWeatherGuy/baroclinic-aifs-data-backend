@@ -27,7 +27,7 @@ os.environ.setdefault("TQDM_DISABLE", "1")   # silence download progress bars (b
 sys.stdout.reconfigure(line_buffering=True)  # so log timestamps match reality
 
 # 🌟 MANUAL RUN OVERRIDE (Set to None to automatically fetch the latest run)
-# Example: MANUAL_RUN_DATE = "20261028" 
+# Example: MANUAL_RUN_DATE = "20261028"
 # Example: MANUAL_RUN_CYCLE = "00" 
 MANUAL_RUN_DATE = "20261222"
 MANUAL_RUN_CYCLE = "12"
