@@ -1,8 +1,14 @@
 name: Generate AIFS Weather Maps
 
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('AIFS {0} {1}z', inputs.date, inputs.run) || 'AIFS build' }}
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('AIFS {0} {1}z', inputs.date, inputs.run) || (github.event.schedule == '30 4 * * *' && 'AIFS 00z (scheduled)' || github.event.schedule == '30 10 * * *' && 'AIFS 06z (scheduled)' || github.event.schedule == '30 16 * * *' && 'AIFS 12z (scheduled)' || github.event.schedule == '30 22 * * *' && 'AIFS 18z (scheduled)' || 'AIFS build') }}
 
 on:
+  schedule:
+    # Fixed UTC schedule = 12:30am, 6:30am, 12:30pm, 6:30pm EDT (11:30pm/5:30am/11:30am/5:30pm EST)
+    - cron: '30 4 * * *'   # 00z run (12:30am EDT)
+    - cron: '30 10 * * *'  # 06z run (6:30am EDT)
+    - cron: '30 16 * * *'  # 12z run (12:30pm EDT)
+    - cron: '30 22 * * *'  # 18z run (6:30pm EDT)
   push:
     branches:
       - main
@@ -19,7 +25,7 @@ on:
 
 # One workflow run per model cycle, so different runs never wait on each other
 concurrency:
-  group: aifs-${{ inputs.date || 'auto' }}-${{ inputs.run || 'auto' }}
+  group: aifs-${{ inputs.date || 'auto' }}-${{ inputs.run || (github.event.schedule == '30 4 * * *' && '00' || github.event.schedule == '30 10 * * *' && '06' || github.event.schedule == '30 16 * * *' && '12' || github.event.schedule == '30 22 * * *' && '18' || 'auto') }}
   cancel-in-progress: false
 
 jobs:
@@ -31,16 +37,19 @@ jobs:
         include:
           - name: batch-1-core
             prune_flag: --prune
-            params: "2t prate 2t_anom z500_anom asnow tp mslp_anom pwat_anom asnow_6h asnow_24h asnow_48h tp_6h tp_24h 2d pwat w10 tcc"
+            params: "2t prate 2t_anom z500_anom asnow tp mslp_anom pwat_anom asnow_6h asnow_24h asnow_48h tp_6h tp_24h 2d pwat cape feels_like w10 tcc lcc mcc hcc"
           - name: batch-2-temps-heights
             prune_flag: --no-prune
-            params: "t850_anom t1000 t500_anom t925 t700_anom t850 t100_anom t700 t50_anom t600 t10_anom t500 z850_anom t400 z700_anom t300"
-          - name: batch-3-upper-strat
+            params: "t850_anom t1000 t500_anom t925 t700_anom t850 t100_anom t700 t50_anom t600 t10_anom t500 z850_anom t400 z700_anom t300 z100_anom t250 z50_anom t200 theta_2pvu t100 z500 t50"
+          - name: batch-3-winds-omega-ivt
             prune_flag: --no-prune
-            params: "t250 z100_anom t200 z50_anom t100 z500 t50 t10 w100 w50 w10_mb w100_anom w50_anom lcc mcc hcc"
-          - name: batch-4-winds-omega-anoms
+            params: "pva w250 w300 w500 w700 w850 w925 w100 w50 w10_mb w100_anom w50_anom t10 omega850 ivt vo850 kuchera vo700 omega700 omega500 omega850_700 omega700_500"
+          - name: batch-4-rh-moisture-fzra
             prune_flag: --no-prune
-            params: "pva w250 w300 w500 w700 w850 w925 omega850 omega700 omega500 omega850_700 omega700_500 lr700_500_anom tp_5d_anom tp_7d_anom tp_10d_anom"
+            params: "kuchera_6h rh1000 kuchera_24h fzra fzra_6h rh925 mt_1000_700 mt_850_700 rh850 mt_850_500 mt_700_500 rh700 tp_5d_anom rh600 tp_7d_anom rh500 tp_10d_anom rh400"
+          - name: batch-5-dynamics-winter
+            prune_flag: --no-prune
+            params: "kuchera_48h rh300 fzra_24h rh250 fzra_48h tadv_1000 tadv_925 tadv_850 tadv_700 lr700_500_anom qdiv_700_500 qvec_850 qdiv_850_500 qvec_700 qdiv_500_300 qvec_500 sepv_700_500 sepv_850_700 rh200 rh150 rh100 rh50 rh10"
 
     name: AIFS ${{ matrix.name }}
 
@@ -62,9 +71,9 @@ jobs:
     - name: Install Python Dependencies
       run: |
         python -m pip install --upgrade pip
-        pip install numpy xarray pillow cfgrib ecmwf-opendata rioxarray boto3 opencv-python-headless matplotlib zstandard netCDF4 huggingface_hub contourpy
+        pip install numpy xarray pillow cfgrib ecmwf-opendata rioxarray boto3 opencv-python-headless matplotlib zstandard netCDF4 huggingface_hub
 
-    - name: Run AIFS Weather Data Texture Pipeline & Upload
+    - name: Run Weather Data Texture Pipeline & Upload
       env:
         B2_KEY_ID: ${{ secrets.B2_KEY_ID }}
         B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
@@ -74,6 +83,31 @@ jobs:
         RUN_HOUR: ${{ inputs.run }}
       run: |
         PARAMS="${{ matrix.params }}"
+        if [ -z "$RUN_DATE" ] || [ -z "$RUN_HOUR" ]; then
+          case "${{ github.event.schedule }}" in
+            "30 4 * * *")
+              RUN_HOUR="00"
+              RUN_DATE="$(date -u +%Y%m%d)"
+              ;;
+            "30 10 * * *")
+              RUN_HOUR="06"
+              RUN_DATE="$(date -u +%Y%m%d)"
+              ;;
+            "30 16 * * *")
+              RUN_HOUR="12"
+              RUN_DATE="$(date -u +%Y%m%d)"
+              ;;
+            "30 22 * * *")
+              RUN_HOUR="18"
+              if [ "$(date -u +%-H)" -lt 6 ]; then
+                RUN_DATE="$(date -u -d 'yesterday' +%Y%m%d)"
+              else
+                RUN_DATE="$(date -u +%Y%m%d)"
+              fi
+              ;;
+          esac
+        fi
+
         if [ -n "$RUN_DATE" ] && [ -n "$RUN_HOUR" ]; then
           python processAIFS.py --date "$RUN_DATE" --run "$RUN_HOUR" ${{ matrix.prune_flag }} $PARAMS
         else

@@ -21,16 +21,17 @@ import boto3
 import contourpy
 import gzip
 import struct
+import diagnostics as diag
 
 os.environ["GDAL_NUM_THREADS"] = "ALL_CPUS"
 os.environ.setdefault("TQDM_DISABLE", "1")   # silence download progress bars (best effort)
 sys.stdout.reconfigure(line_buffering=True)  # so log timestamps match reality
 
-# Optional manual override (leave None to use --date/--run CLI args or auto-detect latest cycle)
+# Optional local manual override (keep None for GitHub Actions / CLI --date --run)
 MANUAL_RUN_DATE = None
 MANUAL_RUN_CYCLE = None
 
-# AIFS Single v2 open data (0p25): 6-hourly to 360h for all four cycles (00/06/12/18z).
+# AIFS Single v2: all four cycles (00/06/12/18z) run 6-hourly out to 360h.
 FORECAST_STEPS = list(range(0, 361, 6))
 
 # Wait up to 10 minutes per missing forecast hour while a run is still disseminating.
@@ -51,7 +52,7 @@ GZIP_THREADS = 4
 MAX_CONCURRENT_PARAMS = 2
 
 # ===========================================================================
-# 🌟 PRIORITY ORDER BOX — Pick which parameter PAIRS run & go live first!
+# PRIORITY ORDER BOX — Pick which parameter PAIRS run & go live first!
 # Any parameters in config/parametersAIFS.json not listed here run right after.
 # ===========================================================================
 PRIORITY_PARAM_PAIRS = [
@@ -63,12 +64,12 @@ PRIORITY_PARAM_PAIRS = [
     ["pwat", "t50_anom"],
 ]
 
-HF_REPO_ID = "PhillyWeatherGuy/baroclinic-aifs-data"
-B2_BUCKET_NAME = "baroclinic-aifs-data"
-
 CLIM_HF_REPO = "PhillyWeatherGuy/baroclinic-climatology"
+AIFS_HF_REPO = "PhillyWeatherGuy/baroclinic-aifs-data"
 CLIM_CACHE_DIR = os.path.join("/tmp", "baroclinic_clim_cache")
 _CLIM_LOCK = threading.Lock()
+_SFC_Z_LOCK = threading.Lock()
+_SFC_Z_CACHE = {}
 
 CONFIG_FILE_PATH = os.path.join("config", "parametersAIFS.json")
 
@@ -79,7 +80,7 @@ INT16_MAX = 32767
 CLIMATOLOGY_CACHE = {}
 
 # ---------------------------------------------------------------------------
-# Timing instrumentation (no behavior change)
+# Timing instrumentation
 # ---------------------------------------------------------------------------
 TIMINGS = {}
 _T_LOCK = threading.Lock()
@@ -108,20 +109,6 @@ def timed(key):
     return deco
 
 
-def _is_step_unavailable_error(exc):
-    """Returns True when the forecast-hour file is not published yet (HTTP 404)."""
-    resp = getattr(exc, "response", None)
-    if getattr(resp, "status_code", None) == 404:
-        return True
-    msg = str(exc).lower()
-    return (
-        "404" in msg
-        or "not found" in msg
-        or "blobnotfound" in msg
-        or "does not exist" in msg
-    )
-
-
 def _gzip_to_file(path, raw_bytes):
     with open(path, "wb") as f:
         f.write(gzip.compress(raw_bytes, compresslevel=GZIP_LEVEL))
@@ -133,10 +120,27 @@ def _print_timing(pid, phases, total):
     print(f"⏱️ [{pid}] total {total:.1f}s || phases: {ph} || thread-summed: {work}", flush=True)
 
 
+def get_forecast_steps(run_hour):
+    # All AIFS Single v2 cycles (00/06/12/18z) run 6-hourly to 360h.
+    return list(FORECAST_STEPS)
+
+
+def _is_step_unavailable_error(exc):
+    """Returns True when the forecast-hour blob is not published yet (HTTP 404)."""
+    resp = getattr(exc, "response", None)
+    status_code = getattr(resp, "status_code", None)
+    if status_code is not None:
+        return status_code == 404
+    msg = str(exc).lower()
+    return (
+        "404" in msg
+        or "blobnotfound" in msg
+        or "404 client error" in msg
+    )
+
+
 def load_parameter_config(param_key="2t"):
-    """
-    Loads parameter configuration from config/parametersAIFS.json
-    """
+    """Loads parameter configuration from config/parametersAIFS.json."""
     if os.path.exists(CONFIG_FILE_PATH):
         with open(CONFIG_FILE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -146,8 +150,7 @@ def load_parameter_config(param_key="2t"):
     raise FileNotFoundError(f"Parameter '{param_key}' not found in {CONFIG_FILE_PATH}")
 
 
-def _normalize_lat_lon(ds):
-    """Standardizes coordinate names, descending latitude (90 -> -90), and [-180, 180) longitude."""
+def _normalize_ds_coords(ds):
     if "lon" in ds.coords:
         ds = ds.rename({"lon": "longitude"})
     if "lat" in ds.coords:
@@ -162,15 +165,6 @@ def _normalize_lat_lon(ds):
 
 # ---------------------------------------------------------------------------
 # Contours: vectorized extraction + CTV2 binary packing
-#
-# Per level the payload is (all little-endian):
-#   uint32  n_lines
-#   uint32  lens[n_lines]        points per line
-#   int32   start_x[n_lines]     absolute first vertex of each line (x1000)
-#   int32   start_y[n_lines]
-#   int16   dx[sum(lens)-n]      per-vertex deltas, all X first ...
-#   int16   dy[sum(lens)-n]      ... then all Y
-# Every block is a multiple of 4 bytes, so typed arrays stay aligned in JS.
 # ---------------------------------------------------------------------------
 
 def _pack_level(cont_gen, level):
@@ -184,7 +178,6 @@ def _pack_level(cont_gen, level):
     lens = np.diff(off)
     starts = off[:-1]
 
-    # Clamp the wrap-around column to 180, then drop lines lying entirely on a seam.
     x = np.minimum(pts[:, 0], 180.0)
     seam = (np.maximum.reduceat(x, starts) < -179.99) | (np.minimum.reduceat(x, starts) > 179.99)
 
@@ -203,8 +196,6 @@ def _pack_level(cont_gen, level):
     is_start = np.zeros(n, dtype=bool)
     is_start[np.cumsum(lens) - lens] = True
 
-    # Safety net: if two neighbouring vertices are too far apart for int16,
-    # start a new line there instead of overflowing.
     if n > 1:
         is_start[1:] |= (np.abs(np.diff(q, axis=0)) > INT16_MAX).any(axis=1)
 
@@ -237,7 +228,6 @@ def _pack_level(cont_gen, level):
 
 
 def _level_style(level, contours_config):
-    """Name/color/width/opacity for a level."""
     name = str(level)
     unit = None
     for c_def in contours_config:
@@ -261,9 +251,6 @@ def _level_style(level, contours_config):
 
 @timed("contour_math")
 def extract_contour_levels(raw_arr_k, contours_config=None, contour_settings=None):
-    """
-    Returns a list of {"props": {...}, "payload": bytes}, one per contour level that has lines.
-    """
     if not contours_config:
         return []
 
@@ -343,7 +330,6 @@ def extract_contour_levels(raw_arr_k, contours_config=None, contour_settings=Non
 
 @timed("pack")
 def pack_step(levels):
-    """Concatenate one step's level payloads (runs inside the worker thread)."""
     return {
         "blob": b"".join(l["payload"] for l in levels),
         "props": [l["props"] for l in levels],
@@ -351,7 +337,6 @@ def pack_step(levels):
 
 
 def assemble_contour_file(steps):
-    """steps: {step_int: {"blob": bytes, "props": [...]}} -> full CTV2 file bytes."""
     parts = [CONTOUR_FORMAT.encode("ascii"), struct.pack("<I", len(steps))]
     for step in sorted(steps):
         entry = steps[step]
@@ -360,11 +345,55 @@ def assemble_contour_file(steps):
     return b"".join(parts)
 
 
+def compute_apparent_temperature_k(t_k, d_k, u_ms, v_ms):
+    """
+    Computes 2m Apparent Temperature (Wind Chill when cold & windy,
+    NOAA Rothfusz Heat Index when warm & humid, otherwise raw 2m temp).
+    Returns values in Kelvin.
+    """
+    t_f = (t_k - 273.15) * 1.8 + 32.0
+    d_c = d_k - 273.15
+    t_c = t_k - 273.15
+
+    e = 6.112 * np.exp((17.67 * d_c) / np.maximum(1e-4, d_c + 243.5))
+    es = 6.112 * np.exp((17.67 * t_c) / np.maximum(1e-4, t_c + 243.5))
+    rh = np.clip(100.0 * (e / np.maximum(1e-4, es)), 0.0, 100.0)
+
+    wind_mph = np.hypot(u_ms, v_ms) * 2.236936
+    app_f = t_f.copy()
+
+    wc_mask = (t_f <= 50.0) & (wind_mph >= 3.0)
+    if np.any(wc_mask):
+        w_pow = np.power(np.maximum(0.1, wind_mph[wc_mask]), 0.16)
+        app_f[wc_mask] = (
+            35.74
+            + 0.6215 * t_f[wc_mask]
+            - 35.75 * w_pow
+            + 0.4275 * t_f[wc_mask] * w_pow
+        )
+
+    hi_mask = t_f >= 80.0
+    if np.any(hi_mask):
+        t_m = t_f[hi_mask]
+        r_m = rh[hi_mask]
+        hi = (
+            -42.379
+            + 2.04901523 * t_m
+            + 10.14333127 * r_m
+            - 0.22475541 * t_m * r_m
+            - 0.00683783 * (t_m ** 2)
+            - 0.05481717 * (r_m ** 2)
+            + 0.00122874 * (t_m ** 2) * r_m
+            + 0.00085282 * t_m * (r_m ** 2)
+            - 0.00000199 * (t_m ** 2) * (r_m ** 2)
+        )
+        app_f[hi_mask] = np.maximum(t_m, hi)
+
+    return (app_f - 32.0) / 1.8 + 273.15
+
+
 def normalize_array(raw_arr, param_config):
-    """
-    🌟 DYNAMIC UNIVERSAL NORMALIZER
-    Dynamically scales raw GRIB values into 8-bit image bytes based on parametersAIFS.json
-    """
+    """Dynamically scales raw GRIB values into 8-bit image bytes based on parametersAIFS.json."""
     scaling = param_config.get("scaling", {})
     mode = scaling.get("mode", "linear")
 
@@ -373,11 +402,9 @@ def normalize_array(raw_arr, param_config):
         v = np.nan_to_num(raw_arr, nan=0.0) * multiplier
         val_pts = scaling["val_points"]
         byte_pts = scaling["byte_points"]
-
         return np.interp(v, val_pts, byte_pts).astype(np.uint8)
 
     else:
-        # Standard Linear Scaling (Temperature, Pressure, Omega, Anomaly, etc.)
         min_v = scaling.get("min_val", param_config.get("min_val", 0.0))
         max_v = scaling.get("max_val", param_config.get("max_val", 255.0))
         multiplier = scaling.get("unit_multiplier", 1.0)
@@ -446,7 +473,6 @@ def _sample_clim_at_dt(clim_key, dt_utc, target_shape=(721, 1440)):
         if hours[h_idx] == hr:
             grid = data[d_idx, h_idx]
         else:
-            # Blend neighboring 6-hour slices for intermediate valid times
             h0 = (hr // 6) * 6
             h1_dt = dt_utc + datetime.timedelta(hours=(h0 + 6 - hr))
             h0_idx = int(np.where(hours == h0)[0][0])
@@ -480,17 +506,14 @@ def get_climatology_grid(clim_key, target_date=None, chosen_run=0, step=0, targe
 
 @timed("decode_all")
 def process_thickness_grib(grib_path, contour_config):
-    """
-    🌟 Computes 1000-500mb thickness in decameters (dam): (Z500 - Z1000) / 98.0665
-    """
+    """Computes 1000-500mb thickness in decameters (dam): (Z500 - Z1000) / 98.0665."""
     ds = xr.open_dataset(grib_path, engine="cfgrib", backend_kwargs={"errors": "ignore"})
-    ds = _normalize_lat_lon(ds)
+    ds = _normalize_ds_coords(ds)
 
     target_var = "z" if "z" in ds else list(ds.data_vars)[0]
     da = ds[target_var]
 
     level_coord = next((c for c in da.coords if "isobaric" in c.lower() or "level" in c.lower()), None)
-
     if level_coord:
         z500 = da.sel({level_coord: 500}).values.squeeze()
         z1000 = da.sel({level_coord: 1000}).values.squeeze()
@@ -501,7 +524,6 @@ def process_thickness_grib(grib_path, contour_config):
     ds.close()
 
     thickness_dam = (z500 - z1000) / 98.0665
-
     return extract_contour_levels(
         thickness_dam,
         contour_config.get("contours", []),
@@ -512,12 +534,11 @@ def process_thickness_grib(grib_path, contour_config):
 @timed("decode_all")
 def process_grib_to_array(grib_path, param_config, want_raster=True, target_date=None, chosen_run=0, step=0, want_raw=False):
     ds = xr.open_dataset(grib_path, engine="cfgrib", backend_kwargs={"errors": "ignore"})
-    ds = _normalize_lat_lon(ds)
+    ds = _normalize_ds_coords(ds)
 
     grib_var = param_config["grib_param"]
     pid = param_config.get("id", "").lower()
 
-    # 🌟 Lapse Rate (700-500mb), Relative Vorticity (pva), Wind Speed, or Standard Scalar
     if pid.startswith("lr700_500") and "t" in ds and "z" in ds:
         level_coord = next((c for c in ds["t"].coords if "isobaric" in c.lower() or "level" in c.lower()), "isobaricInhPa")
         t7 = np.squeeze(ds["t"].sel({level_coord: 700}).values)
@@ -527,19 +548,12 @@ def process_grib_to_array(grib_path, param_config, want_raster=True, target_date
         dz_km = np.maximum(0.5, (z5 - z7) / 1000.0)
         raw_arr_k = -(t5 - t7) / dz_km
     elif "u" in ds and "v" in ds:
-        u = np.squeeze(ds["u"].values).astype(np.float32)
-        v = np.squeeze(ds["v"].values).astype(np.float32)
-        if pid == "pva":
-            # Derive Relative Vorticity from U and V with cyclic longitude wrap and pole guard
-            lat_rad = np.deg2rad(ds["latitude"].values.astype(np.float64))
-            dlat_rad = np.gradient(lat_rad)
-            dlon_rad = np.deg2rad(np.abs(np.median(np.diff(ds["longitude"].values.astype(np.float64)))))
-            cos_lat = np.maximum(0.08, np.cos(lat_rad))[:, None]
-            dx = 6371229.0 * cos_lat * dlon_rad
-            dy = 6371229.0 * dlat_rad[:, None]  # negative when latitude descends (90 -> -90)
-            dv_dx = (np.roll(v, -1, axis=-1) - np.roll(v, 1, axis=-1)) / (2.0 * dx)
-            du_dy = np.gradient(u, axis=0) / dy
-            raw_arr_k = (dv_dx - du_dy).astype(np.float32)
+        u = np.squeeze(ds["u"].values)
+        v = np.squeeze(ds["v"].values)
+        if pid in ("pva", "vo850", "vo700"):
+            lats = ds["latitude"].values.astype(np.float32)
+            lons = ds["longitude"].values.astype(np.float32)
+            raw_arr_k = diag.compute_relative_vorticity(u, v, lats, lons)
         else:
             raw_arr_k = np.hypot(u, v)
     elif ("10u" in ds and "10v" in ds) or ("u10" in ds and "v10" in ds):
@@ -550,7 +564,6 @@ def process_grib_to_array(grib_path, param_config, want_raster=True, target_date
         target_var = grib_var if (isinstance(grib_var, str) and grib_var in ds) else list(ds.data_vars)[0]
         raw_arr_k = np.squeeze(ds[target_var].values)
         if raw_arr_k.ndim == 3 and pid.startswith("omega"):
-            # Multi-level vertical velocity layer mean (e.g. 850-700mb or 700-500mb)
             raw_arr_k = np.mean(raw_arr_k, axis=0)
 
     ds.close()
@@ -558,37 +571,36 @@ def process_grib_to_array(grib_path, param_config, want_raster=True, target_date
     if param_config.get("category_mode"):
         return np.nan_to_num(raw_arr_k, nan=0.0).clip(0, 255).astype(np.uint8), []
 
-    # 🌟 AIFS cloud cover guard: auto-convert 0..1 fractional GRIB output to 0..100%
-    if pid in {"tcc", "lcc", "mcc", "hcc"}:
-        finite = raw_arr_k[np.isfinite(raw_arr_k)]
-        if finite.size > 0 and float(np.nanmax(finite)) <= 1.5:
+    # AIFS cloud cover can be encoded as 0-1 fraction OR 0-100%; auto-normalize to %.
+    if pid in ("tcc", "lcc", "mcc", "hcc"):
+        raw_arr_k = np.nan_to_num(raw_arr_k, nan=0.0).astype(np.float32)
+        if raw_arr_k.size > 0 and float(np.nanmax(raw_arr_k)) <= 1.5:
             raw_arr_k = raw_arr_k * 100.0
+        raw_arr_k = np.clip(raw_arr_k, 0.0, 100.0)
 
-    # 🌟 Universal Valid-Time Anomaly Subtraction (All 20 HF ERA5 Baselines)
+    # Universal Valid-Time Anomaly Subtraction (HF ERA5 Baselines)
     if param_config.get("is_anomaly") or pid.endswith("_anom"):
         clim_key = param_config.get("clim_key")
         anom_kind = param_config.get("anom_kind", "height")
 
         if anom_kind == "precip_window":
-            # AIFS tp is ALREADY in kg/m^2 (= mm), unlike IFS (m), so do NOT multiply by 1000.0
+            # AIFS tp is already in mm (kg/m^2) — do NOT multiply by 1000 like IFS.
             raw_arr_k = np.nan_to_num(raw_arr_k, nan=0.0).astype(np.float32)
         elif clim_key:
             clim = get_climatology_grid(clim_key, target_date, chosen_run, step, raw_arr_k.shape)
             if anom_kind == "height":
-                val = raw_arr_k / 9.80665  # m^2/s^2 -> meters
+                val = raw_arr_k / 9.80665
                 raw_arr_k = val - clim
             elif anom_kind == "mslp":
-                val = raw_arr_k / 100.0    # Pa -> hPa
+                val = raw_arr_k / 100.0
                 raw_arr_k = val - clim
             elif anom_kind == "pwat":
-                raw_arr_k = (raw_arr_k - clim) * 0.0393701  # mm -> inches
+                raw_arr_k = (raw_arr_k - clim) * 0.0393701
             elif anom_kind == "wind":
-                raw_arr_k = (raw_arr_k - clim) * 1.943844   # m/s -> kts
+                raw_arr_k = (raw_arr_k - clim) * 1.943844
             else:
-                # Temperature (K - K = ΔK/ΔC) & Lapse Rate (°C/km)
                 raw_arr_k = raw_arr_k - clim
 
-    # 🌟 Unit Conversions for Contouring
     elif param_config.get("unit") == "dam" or str(param_config.get("grib_param", "")).lower() in {"z", "gh", "hgt"}:
         raw_arr_k = raw_arr_k / 98.0665
     elif param_config.get("unit") in {"mb", "hPa"} or str(param_config.get("grib_param", "")).lower() in {"msl", "mslp"}:
@@ -604,14 +616,313 @@ def process_grib_to_array(grib_path, param_config, want_raster=True, target_date
         return np.nan_to_num(raw_arr_k, nan=0.0).astype(np.float32), contour_levels
 
     arr_8bit = normalize_array(raw_arr_k, param_config) if want_raster else None
-
     return arr_8bit, contour_levels
+
+
+def _open_sorted_pl_dict(grib_path, var_hint, levels):
+    with xr.open_dataset(grib_path, engine="cfgrib", backend_kwargs={"errors": "ignore"}) as ds:
+        ds = _normalize_ds_coords(ds)
+        lats = ds.latitude.values.astype(np.float32)
+        lons = ds.longitude.values.astype(np.float32)
+        vname = var_hint if var_hint in ds else list(ds.data_vars)[0]
+        da = ds[vname]
+        lvl_coord = next((c for c in da.coords if "isobaric" in c.lower() or "level" in c.lower()), None)
+
+        out = {}
+        if lvl_coord and da[lvl_coord].ndim >= 1 and da[lvl_coord].size > 1:
+            for l in levels:
+                out[int(l)] = np.squeeze(da.sel({lvl_coord: int(l)}).values).astype(np.float32)
+        else:
+            out[int(levels[0])] = np.squeeze(da.values).astype(np.float32)
+        return out, lats, lons
+
+
+def _retrieve_pl_dict(client, target_date, chosen_run, step, param_name, levels, tmp_path):
+    lvls = [int(l) for l in (levels if isinstance(levels, list) else [levels])]
+    try:
+        with tm("download"):
+            client.retrieve(
+                date=target_date,
+                time=int(chosen_run),
+                step=step,
+                stream="oper",
+                type="fc",
+                levtype="pl",
+                levelist=lvls[0] if len(lvls) == 1 else lvls,
+                param=[param_name],
+                target=tmp_path
+            )
+        if os.path.exists(tmp_path):
+            return _open_sorted_pl_dict(tmp_path, param_name, lvls)
+    finally:
+        if os.path.exists(tmp_path):
+            try: os.remove(tmp_path)
+            except Exception: pass
+    return None, None, None
+
+
+def _retrieve_pl_multi(client, target_date, chosen_run, step, param_names, levels, tmp_prefix):
+    """
+    Retrieves multiple pressure-level variables in a single GRIB request (same isobaricInhPa
+    level type), falling back to individual downloads only if cfgrib fails to merge them.
+    """
+    lvls = [int(l) for l in (levels if isinstance(levels, list) else [levels])]
+    combo_path = f"{tmp_prefix}_multi.grib2"
+    try:
+        with tm("download"):
+            client.retrieve(
+                date=target_date,
+                time=int(chosen_run),
+                step=step,
+                stream="oper",
+                type="fc",
+                levtype="pl",
+                levelist=lvls[0] if len(lvls) == 1 else lvls,
+                param=list(param_names),
+                target=combo_path
+            )
+        if os.path.exists(combo_path):
+            with xr.open_dataset(combo_path, engine="cfgrib", backend_kwargs={"errors": "ignore"}) as ds:
+                ds = _normalize_ds_coords(ds)
+                lats = ds.latitude.values.astype(np.float32)
+                lons = ds.longitude.values.astype(np.float32)
+                if all(p in ds for p in param_names):
+                    result = {}
+                    for p in param_names:
+                        da = ds[p]
+                        lvl_coord = next((c for c in da.coords if "isobaric" in c.lower() or "level" in c.lower()), None)
+                        out = {}
+                        if lvl_coord and da[lvl_coord].ndim >= 1 and da[lvl_coord].size > 1:
+                            for l in lvls:
+                                out[int(l)] = np.squeeze(da.sel({lvl_coord: int(l)}).values).astype(np.float32)
+                        else:
+                            out[int(lvls[0])] = np.squeeze(da.values).astype(np.float32)
+                        result[p] = out
+                    return result, lats, lons
+    except Exception as e:
+        if _is_step_unavailable_error(e):
+            raise
+    finally:
+        if os.path.exists(combo_path):
+            try: os.remove(combo_path)
+            except Exception: pass
+
+    # Fallback: fetch each variable separately
+    result = {}
+    lats, lons = None, None
+    for p in param_names:
+        d, la, lo = _retrieve_pl_dict(client, target_date, chosen_run, step, p, lvls, f"{tmp_prefix}_{p}.grib2")
+        result[p] = d
+        if la is not None:
+            lats, lons = la, lo
+    return result, lats, lons
+
+
+def _retrieve_sfc_arr(client, target_date, chosen_run, step, param_name, tmp_path, category_mode=False):
+    try:
+        with tm("download"):
+            client.retrieve(
+                date=target_date,
+                time=int(chosen_run),
+                step=step,
+                stream="oper",
+                type="fc",
+                levtype="sfc",
+                param=[param_name],
+                target=tmp_path
+            )
+        if os.path.exists(tmp_path):
+            with xr.open_dataset(tmp_path, engine="cfgrib", backend_kwargs={"errors": "ignore"}) as ds:
+                ds = _normalize_ds_coords(ds)
+                vname = param_name if param_name in ds else list(ds.data_vars)[0]
+                arr = np.squeeze(ds[vname].values)
+                if category_mode:
+                    return np.nan_to_num(arr, nan=0.0).clip(0, 255).astype(np.uint8)
+                return np.nan_to_num(arr, nan=0.0).astype(np.float32)
+    finally:
+        if os.path.exists(tmp_path):
+            try: os.remove(tmp_path)
+            except Exception: pass
+    return None
+
+
+def _get_cached_sfc_geopotential(client, target_date, chosen_run, step, tmp_path):
+    """Caches static surface geopotential (orography) per run for CAPE surface pressure."""
+    key = f"{target_date}_{chosen_run}"
+    with _SFC_Z_LOCK:
+        if key in _SFC_Z_CACHE:
+            return _SFC_Z_CACHE[key]
+    try:
+        z_sfc = _retrieve_sfc_arr(client, target_date, chosen_run, step, "z", tmp_path)
+        if z_sfc is not None:
+            with _SFC_Z_LOCK:
+                _SFC_Z_CACHE[key] = z_sfc
+            return z_sfc
+    except Exception as e:
+        if _is_step_unavailable_error(e):
+            raise
+    return None
+
+
+def fetch_and_process_derived_step(client, target_date, chosen_run, step, param_config, model_name, quiet_404=False):
+    pid = param_config["id"]
+    kind = param_config["derived"]
+    levels = param_config.get("levelist", [])
+    pref = f"{model_name}_{pid}_{step:03d}"
+
+    try:
+        if kind == "relative_humidity":
+            lvl = int(levels[0] if isinstance(levels, list) else levels)
+            pl_d, _, _ = _retrieve_pl_multi(client, target_date, chosen_run, step, ["q", "t"], [lvl], pref)
+            rh = diag.compute_relative_humidity(pl_d["q"][lvl], pl_d["t"][lvl], lvl)
+            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            return step, normalize_array(rh, param_config), pack_step([]), None, "ok"
+
+        elif kind == "mucape":
+            t2m = _retrieve_sfc_arr(client, target_date, chosen_run, step, "2t", f"{pref}_2t.grib2")
+            td2m = _retrieve_sfc_arr(client, target_date, chosen_run, step, "2d", f"{pref}_2d.grib2")
+            msl = _retrieve_sfc_arr(client, target_date, chosen_run, step, "msl", f"{pref}_msl.grib2")
+            z_sfc = _get_cached_sfc_geopotential(client, target_date, chosen_run, step, f"{pref}_zsfc.grib2")
+            pl_d, _, _ = _retrieve_pl_multi(client, target_date, chosen_run, step, ["t", "q"], levels, pref)
+            if t2m is None or td2m is None or msl is None or not pl_d.get("t") or not pl_d.get("q"):
+                return step, None, None, None, "error"
+            cape = diag.compute_mucape(t2m, td2m, msl, z_sfc, pl_d["t"], pl_d["q"], levels)
+            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            return step, normalize_array(cape, param_config), pack_step([]), None, "ok"
+
+        elif kind == "temp_adv_fronto":
+            lvl = int(levels[0] if isinstance(levels, list) else levels)
+            pl_d, lats, lons = _retrieve_pl_multi(client, target_date, chosen_run, step, ["t", "u", "v"], [lvl], pref)
+            adv, fronto = diag.compute_temp_advection_and_frontogenesis(pl_d["t"][lvl], pl_d["u"][lvl], pl_d["v"][lvl], lats, lons)
+            frame_arr = normalize_array(adv, param_config)
+            c_levels = extract_contour_levels(fronto, param_config.get("contours", []), param_config.get("contours_settings"))
+            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            return step, frame_arr, pack_step(c_levels), None, "ok"
+
+        elif kind == "q_vector":
+            lvl = int(levels[0] if isinstance(levels, list) else levels)
+            pl_d, lats, lons = _retrieve_pl_multi(client, target_date, chosen_run, step, ["t", "z"], [lvl], pref)
+            q_mag, _ = diag.compute_q_vector(pl_d["t"][lvl], pl_d["z"][lvl], lvl, lats, lons)
+            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            return step, normalize_array(q_mag, param_config), pack_step([]), None, "ok"
+
+        elif kind == "q_div_layer":
+            pl_d, lats, lons = _retrieve_pl_multi(client, target_date, chosen_run, step, ["t", "z"], levels, pref)
+            divs = [diag.compute_q_vector(pl_d["t"][int(l)], pl_d["z"][int(l)], int(l), lats, lons)[1] for l in levels]
+            mean_div = np.mean(np.stack(divs, axis=0), axis=0)
+            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            return step, normalize_array(mean_div, param_config), pack_step([]), None, "ok"
+
+        elif kind in ("ivt", "moisture_transport"):
+            pl_d, _, _ = _retrieve_pl_multi(client, target_date, chosen_run, step, ["q", "u", "v"], levels, pref)
+            val = diag.compute_ivt_or_layer_transport(pl_d["q"], pl_d["u"], pl_d["v"], levels, as_mean_gkg_ms=False)
+            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            return step, normalize_array(val, param_config), pack_step([]), None, "ok"
+
+        elif kind == "sepv_layer":
+            p_bot, p_top = max(levels), min(levels)
+            pl_d, lats, lons = _retrieve_pl_multi(client, target_date, chosen_run, step, ["t", "u", "v"], [p_bot, p_top], pref)
+            sepv = diag.compute_layer_sepv(
+                pl_d["t"][p_bot], pl_d["u"][p_bot], pl_d["v"][p_bot], p_bot,
+                pl_d["t"][p_top], pl_d["u"][p_top], pl_d["v"][p_top], p_top,
+                lats, lons
+            )
+            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            return step, normalize_array(sepv, param_config), pack_step([]), None, "ok"
+
+        elif kind == "theta_2pvu":
+            pl_d, lats, lons = _retrieve_pl_multi(client, target_date, chosen_run, step, ["t", "u", "v"], levels, pref)
+            th = diag.compute_2pvu_theta(pl_d["t"], pl_d["u"], pl_d["v"], levels, lats, lons, target_pvu=2.0)
+            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            return step, normalize_array(th, param_config), pack_step([]), None, "ok"
+
+        elif kind == "kuchera_snow":
+            # AIFS sf is in mm (kg/m^2) -> * 0.0393701 for liquid-equivalent inches
+            sf_mm = _retrieve_sfc_arr(client, target_date, chosen_run, step, "sf", f"{pref}_sf.grib2")
+            t_d, _, _ = _retrieve_pl_dict(client, target_date, chosen_run, step, "t", [1000, 925, 850, 700, 600, 500], f"{pref}_t.grib2")
+            if sf_mm is None or not t_d:
+                return step, None, None, None, "error"
+            slr = diag.compute_kuchera_slr(t_d)
+            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            return step, {"sf_in": sf_mm * 0.0393701, "slr": slr}, pack_step([]), None, "ok"
+
+        elif kind == "fzra":
+            # AIFS tp and sf are in mm (kg/m^2) -> * 0.0393701 for inches
+            tp_mm = _retrieve_sfc_arr(client, target_date, chosen_run, step, "tp", f"{pref}_tp.grib2")
+            sf_mm = _retrieve_sfc_arr(client, target_date, chosen_run, step, "sf", f"{pref}_sf.grib2")
+            t2m = _retrieve_sfc_arr(client, target_date, chosen_run, step, "2t", f"{pref}_2t.grib2")
+            t_d, _, _ = _retrieve_pl_dict(client, target_date, chosen_run, step, "t", [850, 700, 500], f"{pref}_t.grib2")
+            if tp_mm is None or t2m is None or not t_d:
+                return step, None, None, None, "error"
+            if sf_mm is None:
+                sf_mm = np.zeros_like(tp_mm, dtype=np.float32)
+
+            aloft_stack = np.stack([t_d[l] for l in (850, 700, 500)], axis=0)
+            aloft_valid = np.where((aloft_stack > 100.0) & (aloft_stack < 350.0), aloft_stack, np.nan)
+            max_aloft_t = np.nan_to_num(np.nanmax(aloft_valid, axis=0), nan=260.0)
+
+            is_fzra = ((t2m <= 273.15) & (max_aloft_t > 273.15)).astype(np.uint8)
+            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            return step, {"tp_in": tp_mm * 0.0393701, "sf_in": sf_mm * 0.0393701, "is_fzra": is_fzra}, pack_step([]), None, "ok"
+
+    except Exception as e:
+        if _is_step_unavailable_error(e):
+            if not quiet_404:
+                print(f"  ⏳ [{pid}] F{step:03d} not available yet")
+            return step, None, None, None, "not_available"
+        print(f"  ❌ [{pid}] Derived error F{step:03d}: {e}")
+    return step, None, None, None, "error"
 
 
 def fetch_and_process_step(client, target_date, chosen_run, step, param_config, model_name, quiet_404=False):
     patterns = param_config["filename_patterns"]
+    grib_file = patterns["grib"].format(model=model_name, param=param_config["id"], step=step)
+
+    if param_config.get("derived"):
+        return fetch_and_process_derived_step(client, target_date, chosen_run, step, param_config, model_name, quiet_404=quiet_404)
+
     pid = param_config.get("id", "")
-    grib_file = patterns["grib"].format(model=model_name, param=pid, step=step)
+
+    # Specialized retrieval for 2m Apparent Temperature (requires 2t, 2d, 10u, 10v)
+    if pid == "feels_like":
+        grib_t = f"{model_name}_feels_t_{step:03d}.grib2"
+        grib_w = f"{model_name}_feels_w_{step:03d}.grib2"
+        try:
+            with tm("download"):
+                client.retrieve(date=target_date, time=int(chosen_run), step=step, stream="oper", type="fc", levtype="sfc", param=["2t", "2d"], target=grib_t)
+                client.retrieve(date=target_date, time=int(chosen_run), step=step, stream="oper", type="fc", levtype="sfc", param=["10u", "10v"], target=grib_w)
+
+            with xr.open_dataset(grib_t, engine="cfgrib", backend_kwargs={"errors": "ignore"}) as ds_t:
+                ds_t = _normalize_ds_coords(ds_t)
+                var_t = "2t" if "2t" in ds_t else ("t2m" if "t2m" in ds_t else list(ds_t.data_vars)[0])
+                var_d = "2d" if "2d" in ds_t else ("d2m" if "d2m" in ds_t else list(ds_t.data_vars)[1])
+                t_k = np.squeeze(ds_t[var_t].values)
+                d_k = np.squeeze(ds_t[var_d].values)
+
+            with xr.open_dataset(grib_w, engine="cfgrib", backend_kwargs={"errors": "ignore"}) as ds_w:
+                ds_w = _normalize_ds_coords(ds_w)
+                u_k = "10u" if "10u" in ds_w else ("u10" if "u10" in ds_w else list(ds_w.data_vars)[0])
+                v_k = "10v" if "10v" in ds_w else ("v10" if "v10" in ds_w else list(ds_w.data_vars)[1])
+                u_ms = np.squeeze(ds_w[u_k].values)
+                v_ms = np.squeeze(ds_w[v_k].values)
+
+            app_k = compute_apparent_temperature_k(t_k, d_k, u_ms, v_ms)
+            frame_arr = normalize_array(app_k, param_config)
+            packed = pack_step([])
+            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            return step, frame_arr, packed, None, "ok"
+        except Exception as e:
+            if _is_step_unavailable_error(e):
+                if not quiet_404:
+                    print(f"  ⏳ [{pid}] F{step:03d} not available yet")
+                return step, None, None, None, "not_available"
+            print(f"  ❌ [{pid}] Error calculating feels_like F{step:03d}: {e}")
+            return step, None, None, None, "error"
+        finally:
+            for gf in (grib_t, grib_w):
+                if os.path.exists(gf):
+                    try: os.remove(gf)
+                    except Exception: pass
 
     grib_p = param_config["grib_param"]
     retrieve_kwargs = {
@@ -622,7 +933,7 @@ def fetch_and_process_step(client, target_date, chosen_run, step, param_config, 
         "levtype": param_config.get("levtype", "sfc"),
         "param": grib_p if isinstance(grib_p, list) else [grib_p],
         "target": grib_file,
-        "stream": "oper",
+        "stream": "oper"
     }
 
     if "levelist" in param_config:
@@ -651,97 +962,58 @@ def fetch_and_process_step(client, target_date, chosen_run, step, param_config, 
 
             ptype_source = param_config.get("ptype_source")
             if ptype_source:
-                # 🌟 AIFS-specific precipitation type derivation (2t + 850/700/500mb T)
-                if pid == "prate":
-                    t2m_file = f"{model_name}_{pid}_2t_{step:03d}.grib2"
-                    t_pl_file = f"{model_name}_{pid}_t_pl_{step:03d}.grib2"
+                if param_config["id"] == "prate":
+                    t2m_file = f"{model_name}_{param_config['id']}_2t_{step:03d}.grib2"
+                    t_pl_file = f"{model_name}_{param_config['id']}_t_pl_{step:03d}.grib2"
                     try:
                         with tm("download_ptype"):
-                            client.retrieve(
-                                date=target_date, time=int(chosen_run), step=step,
-                                stream="oper", type="fc", levtype="sfc", param=["2t"], target=t2m_file
-                            )
-                            client.retrieve(
-                                date=target_date, time=int(chosen_run), step=step,
-                                stream="oper", type="fc", levtype="pl", levelist=[850, 700, 500],
-                                param=["t"], target=t_pl_file
-                            )
+                            client.retrieve(date=target_date, time=int(chosen_run), step=step, stream="oper", type="fc", levtype="sfc", param=["2t"], target=t2m_file)
+                            client.retrieve(date=target_date, time=int(chosen_run), step=step, stream="oper", type="fc", levtype="pl", levelist=[850, 700, 500], param=["t"], target=t_pl_file)
 
                         if os.path.exists(t2m_file) and os.path.exists(t_pl_file):
-                            ds_2t = _normalize_lat_lon(
-                                xr.open_dataset(t2m_file, engine="cfgrib", backend_kwargs={"errors": "ignore"})
-                            )
-                            t2m_var = next(iter(ds_2t.data_vars))
-                            t2m_da = ds_2t[t2m_var].squeeze()
+                            with xr.open_dataset(t2m_file, engine="cfgrib", backend_kwargs={"errors": "ignore"}) as ds_2t:
+                                ds_2t = _normalize_ds_coords(ds_2t)
+                                t2m_var = next(iter(ds_2t.data_vars))
+                                t2m_vals = ds_2t[t2m_var].squeeze().values
 
-                            ds_t = _normalize_lat_lon(
-                                xr.open_dataset(t_pl_file, engine="cfgrib", backend_kwargs={"errors": "ignore"})
-                            )
-                            t_var = next(iter(ds_t.data_vars))
-                            t_pl_da = ds_t[t_var].squeeze()
+                            with xr.open_dataset(t_pl_file, engine="cfgrib", backend_kwargs={"errors": "ignore"}) as ds_t:
+                                ds_t = _normalize_ds_coords(ds_t)
+                                t_var = next(iter(ds_t.data_vars))
+                                t_pl_da = ds_t[t_var].squeeze()
+                                level_dim = next((dim for dim in t_pl_da.dims if "isobaric" in dim.lower() or "level" in dim.lower()), None)
+                                if level_dim:
+                                    t_pl_da = t_pl_da.where((t_pl_da > 100) & (t_pl_da < 350))
+                                    max_col_t = t_pl_da.max(dim=level_dim).values
+                                else:
+                                    max_col_t = t_pl_da.max(dim=t_pl_da.dims[0]).values
 
-                            level_dim = next(
-                                (dim for dim in t_pl_da.dims if "isobaric" in dim.lower() or "level" in dim.lower()),
-                                None
-                            )
-                            if level_dim:
-                                t_pl_da = t_pl_da.where((t_pl_da > 100) & (t_pl_da < 350))
-                                max_col_t = t_pl_da.max(dim=level_dim)
-                            else:
-                                max_col_t = t_pl_da.max(dim=t_pl_da.dims[0])
-
-                            # 1 = Rain, 3 = Mix/Freezing, 5 = Snow
-                            ptype_arr = np.zeros_like(t2m_da.values, dtype=np.uint8)
-                            rain_mask = t2m_da.values > 274.817
+                            ptype_arr = np.zeros_like(t2m_vals, dtype=np.uint8)
+                            rain_mask = t2m_vals > 274.817
                             ptype_arr[rain_mask] = 1
+
                             surf_freeze = ~rain_mask
-                            warm_nose = max_col_t.values > 273.15
+                            warm_nose = max_col_t > 273.15
                             ptype_arr[surf_freeze & warm_nose] = 3
                             ptype_arr[surf_freeze & ~warm_nose] = 5
 
                             if frame_arr is not None:
                                 ptype_arr[frame_arr == 0] = 0
-
-                            ds_2t.close()
-                            ds_t.close()
                     except Exception as e:
                         if _is_step_unavailable_error(e):
                             raise
-                        print(f"  ⚠️ [{pid}] AIFS Ptype derivation failed F{step:03d}: {e}")
+                        print(f"  ⚠️ [{param_config['id']}] AIFS Ptype derivation failed F{step:03d}: {e}")
                     finally:
-                        for fpath in (t2m_file, t_pl_file):
-                            if os.path.exists(fpath):
-                                try: os.remove(fpath)
+                        for pf in (t2m_file, t_pl_file):
+                            if os.path.exists(pf):
+                                try: os.remove(pf)
                                 except Exception: pass
-                else:
-                    ptype_file = f"{model_name}_{pid}_ptype_{step:03d}.grib2"
-                    ptype_retrieve_kwargs = dict(retrieve_kwargs)
-                    ptype_retrieve_kwargs.update({
-                        "param": [ptype_source["grib_param"]],
-                        "levtype": ptype_source.get("levtype", "sfc"),
-                        "type": ptype_source.get("type", param_config.get("type", "fc")),
-                        "target": ptype_file,
-                    })
-                    try:
-                        with tm("download_ptype"):
-                            client.retrieve(**ptype_retrieve_kwargs)
-                        if os.path.exists(ptype_file):
-                            ptype_config = {**ptype_source, "category_mode": True}
-                            ptype_arr, _ = process_grib_to_array(ptype_file, ptype_config)
-                    except Exception as e:
-                        print(f"  ⚠️ [{pid}] Precipitation type unavailable F{step:03d}: {e}")
-                    finally:
-                        if os.path.exists(ptype_file):
-                            try: os.remove(ptype_file)
-                            except Exception: pass
 
-            # Retrieve and extract all contour sources (e.g. MSLP + 1000-500mb Thickness or z500/z250/etc.)
             if contour_sources:
                 for c_src in contour_sources:
                     c_id = c_src.get("id", c_src.get("grib_param", "contour"))
                     c_grib_file = patterns["grib"].format(
                         model=model_name,
-                        param=f"{pid}_{c_id}",
+                        param=f"{param_config['id']}_{c_id}",
                         step=step
                     )
                     c_kwargs = dict(retrieve_kwargs)
@@ -764,21 +1036,20 @@ def fetch_and_process_step(client, target_date, chosen_run, step, param_config, 
                             else:
                                 c_cfg = {**param_config, **c_src, "id": c_id, "is_anomaly": False}
                                 _, levels = process_grib_to_array(
-                                    c_grib_file, c_cfg, want_raster=False, target_date=target_date
+                                    c_grib_file, c_cfg, want_raster=False, target_date=target_date, chosen_run=chosen_run, step=step
                                 )
                             contour_levels.extend(levels)
                     except Exception as e:
                         if _is_step_unavailable_error(e):
                             raise
-                        print(f"  ❌ [{pid}] Contour error ({c_id}) F{step:03d}: {e}")
+                        print(f"  ❌ [{param_config['id']}] Contour error ({c_id}) F{step:03d}: {e}")
                     finally:
                         if os.path.exists(c_grib_file):
                             try: os.remove(c_grib_file)
                             except Exception: pass
 
             packed = pack_step(contour_levels)
-
-            print(f"  ⚡ [{pid}] Processed F{step:03d}")
+            print(f"  ⚡ [{param_config['id']}] Processed F{step:03d}")
             return step, frame_arr, packed, ptype_arr, "ok"
     except Exception as e:
         if os.path.exists(grib_file):
@@ -786,17 +1057,14 @@ def fetch_and_process_step(client, target_date, chosen_run, step, param_config, 
             except Exception: pass
         if _is_step_unavailable_error(e):
             if not quiet_404:
-                print(f"  ⏳ [{pid}] F{step:03d} not available yet")
+                print(f"  ⏳ [{param_config['id']}] F{step:03d} not available yet")
             return step, None, None, None, "not_available"
-        print(f"  ❌ [{pid}] Error processing F{step:03d}: {e}")
+        print(f"  ❌ [{param_config['id']}] Error processing F{step:03d}: {e}")
     return step, None, None, None, "error"
 
 
 @timed("stack")
 def build_volume_chunks(frame_arrays, steps_written, model_name, param_config, target_date, chosen_run, ptype_arrays=None):
-    """
-    🌟 Builds contiguous 3D binary time-volume chunks [T, H, W]
-    """
     if not frame_arrays:
         return [], 0, 0
 
@@ -866,7 +1134,7 @@ def upload_single_file(s3_client, bucket_name, filepath, filename):
         print(f"  ❌ Failed to upload {filename}: {e}")
 
 
-def upload_to_b2_parallel(folder_path, bucket_name=B2_BUCKET_NAME):
+def upload_to_b2_parallel(folder_path, bucket_name="baroclinic-aifs-data"):
     endpoint = os.environ.get("B2_ENDPOINT")
     key_id = os.environ.get("B2_KEY_ID")
     app_key = os.environ.get("B2_APPLICATION_KEY")
@@ -907,7 +1175,7 @@ def upload_to_b2_parallel(folder_path, bucket_name=B2_BUCKET_NAME):
         concurrent.futures.wait(futures)
 
 
-def upload_to_huggingface(folder_path, repo_id=HF_REPO_ID):
+def upload_to_huggingface(folder_path, repo_id=AIFS_HF_REPO):
     hf_token = os.environ.get("HF_TOKEN")
     if not hf_token:
         print("⚠️ HF_TOKEN not set in environment. Skipping Hugging Face upload.")
@@ -921,18 +1189,15 @@ def upload_to_huggingface(folder_path, repo_id=HF_REPO_ID):
             folder_path=folder_path,
             repo_id=repo_id,
             repo_type="dataset",
-            commit_message=f"Upload AIFS model grids: {folder_path}"
+            commit_message=f"Upload model grids: {folder_path}"
         )
         print(f"  ✅ Uploaded to Hugging Face: {folder_path}")
     except Exception as e:
         print(f"  ❌ Failed to upload to Hugging Face: {e}")
 
 
-def prune_old_huggingface_runs(repo_id=HF_REPO_ID, days_to_keep=3):
-    """
-    🌟 Automatically prunes dated files older than `days_to_keep` days from Hugging Face.
-    Leaves un-dated master pointers (manifest.json, latest contours) completely intact.
-    """
+def prune_old_huggingface_runs(repo_id=AIFS_HF_REPO, days_to_keep=3):
+    """Automatically prunes dated files older than days_to_keep from Hugging Face."""
     hf_token = os.environ.get("HF_TOKEN")
     if not hf_token:
         return
@@ -1002,7 +1267,7 @@ def upload_pair_to_huggingface(folder_paths, label="pair"):
         for folder in valid_folders:
             for fname in os.listdir(folder):
                 if fname == "manifest.json":
-                    continue  # Avoid filename clash between paired params; frontend uses {model}_{param}_manifest.json
+                    continue
                 src = os.path.join(folder, fname)
                 if os.path.isfile(src):
                     shutil.move(src, os.path.join(staging_dir, fname))
@@ -1016,6 +1281,28 @@ def upload_pair_to_huggingface(folder_paths, label="pair"):
                 shutil.rmtree(folder, ignore_errors=True)
 
 
+def resolve_run_cycle(custom_run=None, custom_date=None):
+    if custom_run and custom_date:
+        return str(custom_run).zfill(2), str(custom_date)
+    if MANUAL_RUN_DATE and MANUAL_RUN_CYCLE:
+        return str(MANUAL_RUN_CYCLE).zfill(2), str(MANUAL_RUN_DATE)
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    current_hour = now_utc.hour
+
+    # AIFS cycles become available ~4h after init (04:30, 10:30, 16:30, 22:30 UTC)
+    if current_hour >= 22:
+        return "18", now_utc.strftime("%Y%m%d")
+    elif current_hour >= 16:
+        return "12", now_utc.strftime("%Y%m%d")
+    elif current_hour >= 10:
+        return "06", now_utc.strftime("%Y%m%d")
+    elif current_hour >= 4:
+        return "00", now_utc.strftime("%Y%m%d")
+    else:
+        return "18", (now_utc - datetime.timedelta(days=1)).strftime("%Y%m%d")
+
+
 def run_master_pipeline(selected_param_key="2t", custom_run=None, custom_date=None, do_upload=True):
     MODEL_NAME = "aifs"
     param_config = load_parameter_config(selected_param_key)
@@ -1027,29 +1314,11 @@ def run_master_pipeline(selected_param_key="2t", custom_run=None, custom_date=No
     t_total = time.perf_counter()
     phases = {}
 
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
-    current_hour = now_utc.hour
-
-    if custom_run and custom_date:
-        CHOSEN_RUN, target_date = str(custom_run).zfill(2), str(custom_date)
-    elif MANUAL_RUN_DATE and MANUAL_RUN_CYCLE:
-        CHOSEN_RUN, target_date = str(MANUAL_RUN_CYCLE).zfill(2), str(MANUAL_RUN_DATE)
-    elif current_hour >= 20:
-        CHOSEN_RUN, target_date = "12", now_utc.strftime("%Y%m%d")
-    elif current_hour >= 14:
-        CHOSEN_RUN, target_date = "06", now_utc.strftime("%Y%m%d")
-    elif current_hour >= 8:
-        CHOSEN_RUN, target_date = "00", now_utc.strftime("%Y%m%d")
-    elif current_hour >= 2:
-        CHOSEN_RUN = "18"
-        target_date = (now_utc - datetime.timedelta(days=1)).strftime("%Y%m%d")
-    else:
-        CHOSEN_RUN = "12"
-        target_date = (now_utc - datetime.timedelta(days=1)).strftime("%Y%m%d")
+    CHOSEN_RUN, target_date = resolve_run_cycle(custom_run, custom_date)
 
     init_time_iso = f"{target_date[:4]}-{target_date[4:6]}-{target_date[6:]}T{CHOSEN_RUN}:00:00Z"
 
-    forecast_steps = list(FORECAST_STEPS)
+    forecast_steps = get_forecast_steps(CHOSEN_RUN)
     print(f"🌍 [{param_config['id']}] Model: {MODEL_NAME} | Param: {param_config['name']} | Run: {CHOSEN_RUN}z on {target_date} ({len(forecast_steps)} steps, max F{forecast_steps[-1]:03d})")
 
     for f in glob.glob(f"{MODEL_NAME}_{param_config['id']}_*.grib2"):
@@ -1080,8 +1349,6 @@ def run_master_pipeline(selected_param_key="2t", custom_run=None, custom_date=No
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_CONCURRENT_WORKERS) as executor:
         while not timed_out and (next_idx < len(forecast_steps) or in_flight or retry_queue):
-            # When we hit an unavailable forecast hour, finish active downloads and then
-            # wait in order for the next forecast hour (up to STEP_WAIT_TIMEOUT_SEC).
             if retry_queue and not in_flight:
                 retry_queue.sort()
                 step = retry_queue.pop(0)
@@ -1160,22 +1427,91 @@ def run_master_pipeline(selected_param_key="2t", custom_run=None, custom_date=No
         print(f"❌ [{param_config['id']}] No frames processed. Exiting pipeline.")
         return None
 
-    # 🌟 Interval Accumulation Differencing (e.g. 6h / 24h / 48h Snowfall/Precip, prate, or 5/7/10d Precip Anom)
     interval_h = param_config.get("interval_hours")
     if not interval_h:
         match = re.search(r'[-_]?(6|24|48)h(?:r)?$', param_config.get("id", "").lower())
         if match:
             interval_h = int(match.group(1))
 
-    if param_config.get("is_max_accum"):
-        accum_results = {}
-        running_max = None
-        for s in sorted_steps:
-            arr = results[s]
-            running_max = arr.copy() if running_max is None else np.maximum(running_max, arr)
-            accum_results[s] = normalize_array(running_max, param_config)
-        results = accum_results
+    derived_kind = param_config.get("derived")
 
+    # Kuchera Snowfall Accumulation (total, 6h, 24h, 48h) — low-RAM streaming
+    if derived_kind == "kuchera_snow":
+        out_res = {}
+        cum_window = {}
+        prev_sf = None
+        running = None
+        for s in sorted_steps:
+            cur_sf = results[s]["sf_in"]
+            cur_slr = results[s]["slr"]
+            if prev_sf is None:
+                inc = np.zeros_like(cur_sf, dtype=np.float32)
+                running = np.zeros_like(cur_sf, dtype=np.float32)
+            else:
+                inc = np.maximum(0.0, cur_sf - prev_sf) * cur_slr
+            prev_sf = cur_sf
+            running = running + inc
+            del results[s]
+
+            if interval_h:
+                cum_window[s] = running.copy()
+                cands = [st for st in cum_window if st <= s - interval_h]
+                if cands:
+                    anchor = max(cands)
+                    base = cum_window[anchor]
+                    out_res[s] = normalize_array(np.maximum(0.0, running - base), param_config)
+                    for old_st in [st for st in cum_window if st < anchor]:
+                        del cum_window[old_st]
+                else:
+                    out_res[s] = normalize_array(running, param_config)
+            else:
+                out_res[s] = normalize_array(running, param_config)
+        cum_window.clear()
+        del prev_sf, running
+        results = out_res
+
+    # Freezing Rain Accumulation (total, 6h, 24h, 48h) — derived from liquid precip (tp - sf) + warm nose
+    elif derived_kind == "fzra":
+        out_res = {}
+        cum_window = {}
+        prev_tp = None
+        prev_sf = None
+        running = None
+        for s in sorted_steps:
+            cur_tp = results[s]["tp_in"]
+            cur_sf = results[s]["sf_in"]
+            cur_mask = results[s]["is_fzra"]
+            if prev_tp is None:
+                inc = np.zeros_like(cur_tp, dtype=np.float32)
+                running = np.zeros_like(cur_tp, dtype=np.float32)
+            else:
+                d_tp = np.maximum(0.0, cur_tp - prev_tp)
+                d_sf = np.maximum(0.0, cur_sf - prev_sf)
+                liq_inc = np.maximum(0.0, d_tp - d_sf)
+                inc = liq_inc * cur_mask
+            prev_tp = cur_tp
+            prev_sf = cur_sf
+            running = running + inc
+            del results[s]
+
+            if interval_h:
+                cum_window[s] = running.copy()
+                cands = [st for st in cum_window if st <= s - interval_h]
+                if cands:
+                    anchor = max(cands)
+                    base = cum_window[anchor]
+                    out_res[s] = normalize_array(np.maximum(0.0, running - base), param_config)
+                    for old_st in [st for st in cum_window if st < anchor]:
+                        del cum_window[old_st]
+                else:
+                    out_res[s] = normalize_array(running, param_config)
+            else:
+                out_res[s] = normalize_array(running, param_config)
+        cum_window.clear()
+        del prev_tp, prev_sf, running
+        results = out_res
+
+    # Interval Accumulation Differencing (6h/24h/48h Snow/Precip, prate, and 5d/7d/10d Precip Anomalies)
     elif interval_h:
         diff_results = {}
         is_precip_anom = param_config.get("anom_kind") == "precip_window"
@@ -1193,7 +1529,6 @@ def run_master_pipeline(selected_param_key="2t", custom_run=None, custom_date=No
                 actual_span_h = max(1, s - (prev_s or 0))
 
             diff_mm = np.maximum(0.0, results[s] - prev_arr)
-
             if is_precip_anom and clim_key:
                 clim_mm = get_climatology_grid(clim_key, target_date, CHOSEN_RUN, s, diff_mm.shape)
                 if actual_span_h < interval_h:
@@ -1201,10 +1536,12 @@ def run_master_pipeline(selected_param_key="2t", custom_run=None, custom_date=No
                 anom_in = (diff_mm - clim_mm) * 0.0393701
                 diff_results[s] = normalize_array(anom_in, param_config)
             else:
-                # 🌟 2x2 erosion filter to eliminate AIFS precip/snowfall speckles
+                # 2x2 erosion filter to eliminate AIFS precip speckles
                 if diff_mm.max() > 0:
                     diff_mm = cv2.erode(diff_mm, np.ones((2, 2), np.uint8))
                 diff_results[s] = normalize_array(diff_mm, param_config)
+                if s in ptype_results:
+                    ptype_results[s][diff_results[s] == 0] = 0
         results = diff_results
 
     frame_arrays = [results[s] for s in sorted_steps]
@@ -1363,7 +1700,6 @@ if __name__ == "__main__":
     custom_run = None
     custom_date = None
     run_prune = True
-    explicit_prune_flag = False
 
     args = sys.argv[1:]
     i = 0
@@ -1376,11 +1712,9 @@ if __name__ == "__main__":
             i += 2
         elif args[i] == "--prune":
             run_prune = True
-            explicit_prune_flag = True
             i += 1
         elif args[i] == "--no-prune":
             run_prune = False
-            explicit_prune_flag = True
             i += 1
         else:
             target_params.append(args[i])
@@ -1404,7 +1738,10 @@ if __name__ == "__main__":
         else:
             target_params = ["2t"]
 
-    print(f"🚀 Launching AIFS Pipeline for Parameters: {target_params}")
+    # Lock in the run date/cycle once up front so long batches never drift across a UTC boundary
+    custom_run, custom_date = resolve_run_cycle(custom_run, custom_date)
+
+    print(f"🚀 Launching AIFS Pipeline ({len(target_params)} params) for {custom_date} {custom_run}z: {target_params}")
 
     batch_size = MAX_CONCURRENT_PARAMS
     t_run = time.perf_counter()
