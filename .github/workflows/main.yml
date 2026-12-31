@@ -1,16 +1,48 @@
 name: Generate AIFS Weather Maps
 
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('AIFS {0} {1}z', inputs.date, inputs.run) || 'AIFS build' }}
+
 on:
   push:
     branches:
       - main
-  schedule:
-    - cron: '0 */6 * * *'
   workflow_dispatch:
+    inputs:
+      date:
+        description: 'Run date, YYYYMMDD (leave blank for the latest run)'
+        required: false
+        type: string
+      run:
+        description: 'Run hour, 00/06/12/18 (leave blank for the latest run)'
+        required: false
+        type: string
+
+# One workflow run per model cycle, so different runs never wait on each other
+concurrency:
+  group: aifs-${{ inputs.date || 'auto' }}-${{ inputs.run || 'auto' }}
+  cancel-in-progress: false
 
 jobs:
   build-and-plot:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: batch-1-core
+            prune_flag: --prune
+            params: "2t prate 2t_anom z500_anom asnow tp mslp_anom pwat_anom asnow_6h asnow_24h asnow_48h tp_6h tp_24h 2d pwat w10 tcc"
+          - name: batch-2-temps-heights
+            prune_flag: --no-prune
+            params: "t850_anom t1000 t500_anom t925 t700_anom t850 t100_anom t700 t50_anom t600 t10_anom t500 z850_anom t400 z700_anom t300"
+          - name: batch-3-upper-strat
+            prune_flag: --no-prune
+            params: "t250 z100_anom t200 z50_anom t100 z500 t50 t10 w100 w50 w10_mb w100_anom w50_anom lcc mcc hcc"
+          - name: batch-4-winds-omega-anoms
+            prune_flag: --no-prune
+            params: "pva w250 w300 w500 w700 w850 w925 omega850 omega700 omega500 omega850_700 omega700_500 lr700_500_anom tp_5d_anom tp_7d_anom tp_10d_anom"
+
+    name: AIFS ${{ matrix.name }}
 
     steps:
     - name: Checkout Repository
@@ -38,5 +70,12 @@ jobs:
         B2_APPLICATION_KEY: ${{ secrets.B2_APPLICATION_KEY }}
         B2_ENDPOINT: ${{ secrets.B2_ENDPOINT }}
         HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        RUN_DATE: ${{ inputs.date }}
+        RUN_HOUR: ${{ inputs.run }}
       run: |
-        python processAIFS.py
+        PARAMS="${{ matrix.params }}"
+        if [ -n "$RUN_DATE" ] && [ -n "$RUN_HOUR" ]; then
+          python processAIFS.py --date "$RUN_DATE" --run "$RUN_HOUR" ${{ matrix.prune_flag }} $PARAMS
+        else
+          python processAIFS.py ${{ matrix.prune_flag }} $PARAMS
+        fi
