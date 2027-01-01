@@ -78,33 +78,9 @@ jobs:
         RUN_HOUR: ${{ inputs.run }}
       run: |
         PARAMS="${{ matrix.params }}"
-        if [ -z "$RUN_DATE" ] || [ -z "$RUN_HOUR" ]; then
-          case "${{ github.event.schedule }}" in
-            "30 4 * * *")
-              RUN_HOUR="00"
-              RUN_DATE="$(date -u +%Y%m%d)"
-              ;;
-            "30 10 * * *")
-              RUN_HOUR="06"
-              RUN_DATE="$(date -u +%Y%m%d)"
-              ;;
-            "30 16 * * *")
-              RUN_HOUR="12"
-              RUN_DATE="$(date -u +%Y%m%d)"
-              ;;
-            "30 22 * * *")
-              RUN_HOUR="18"
-              if [ "$(date -u +%-H)" -lt 6 ]; then
-                RUN_DATE="$(date -u -d 'yesterday' +%Y%m%d)"
-              else
-                RUN_DATE="$(date -u +%Y%m%d)"
-              fi
-              ;;
-          esac
-        fi
-
         if [ -n "$RUN_DATE" ] && [ -n "$RUN_HOUR" ]; then
           python processAIFS.py --date "$RUN_DATE" --run "$RUN_HOUR" ${{ matrix.prune_flag }} $PARAMS
         else
           python processAIFS.py ${{ matrix.prune_flag }} $PARAMS
         fi
+
