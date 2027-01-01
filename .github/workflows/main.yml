@@ -1,14 +1,8 @@
 name: Generate AIFS Weather Maps
 
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('AIFS {0} {1}z', inputs.date, inputs.run) || (github.event.schedule == '30 4 * * *' && 'AIFS 00z (scheduled)' || github.event.schedule == '30 10 * * *' && 'AIFS 06z (scheduled)' || github.event.schedule == '30 16 * * *' && 'AIFS 12z (scheduled)' || github.event.schedule == '30 22 * * *' && 'AIFS 18z (scheduled)' || 'AIFS build') }}
+run-name: ${{ inputs.date && inputs.run && format('AIFS {0} {1}z', inputs.date, inputs.run) || 'AIFS build' }}
 
 on:
-  schedule:
-    # Fixed UTC schedule = 12:30am, 6:30am, 12:30pm, 6:30pm EDT (11:30pm/5:30am/11:30am/5:30pm EST)
-    - cron: '30 4 * * *'   # 00z run (12:30am EDT)
-    - cron: '30 10 * * *'  # 06z run (6:30am EDT)
-    - cron: '30 16 * * *'  # 12z run (12:30pm EDT)
-    - cron: '30 22 * * *'  # 18z run (6:30pm EDT)
   push:
     branches:
       - main
@@ -25,8 +19,9 @@ on:
 
 # One workflow run per model cycle, so different runs never wait on each other
 concurrency:
-  group: aifs-${{ inputs.date || 'auto' }}-${{ inputs.run || (github.event.schedule == '30 4 * * *' && '00' || github.event.schedule == '30 10 * * *' && '06' || github.event.schedule == '30 16 * * *' && '12' || github.event.schedule == '30 22 * * *' && '18' || 'auto') }}
+  group: aifs-${{ inputs.date || 'auto' }}-${{ inputs.run || 'auto' }}
   cancel-in-progress: false
+
 
 jobs:
   build-and-plot:
