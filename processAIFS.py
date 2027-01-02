@@ -1684,11 +1684,142 @@ def run_master_pipeline(selected_param_key="2t", custom_run=None, custom_date=No
     return output_dist_dir
 
 
+def _fetch_aifs_cube_step(client, target_date, chosen_run, step, cube_coord, quiet_404=False):
+    from cube_packer import CUBE_LEVELS, OMEGA_LEVELS
+    pref = f"aifs_cube_f{int(step):03d}"
+    fields = {}
+    try:
+        pl_d, _, _ = _retrieve_pl_multi(client, target_date, chosen_run, step, ["t", "q", "u", "v", "z"], CUBE_LEVELS, f"{pref}_pl")
+        if not pl_d or not pl_d.get("t"):
+            raise FileNotFoundError(f"404 not found: AIFS pl F{step:03d}")
+
+        for lvl in CUBE_LEVELS:
+            l_int = int(lvl)
+            t_arr = pl_d["t"][l_int]
+            q_arr = pl_d["q"][l_int]
+            fields[("pl", "t", l_int)] = t_arr
+            fields[("pl", "r", l_int)] = diag.compute_relative_humidity(q_arr, t_arr, l_int)
+            fields[("pl", "u", l_int)] = pl_d["u"][l_int]
+            fields[("pl", "v", l_int)] = pl_d["v"][l_int]
+            fields[("pl", "gh", l_int)] = pl_d["z"][l_int] / 9.80665
+
+        w_d, _, _ = _retrieve_pl_dict(client, target_date, chosen_run, step, "w", OMEGA_LEVELS, f"{pref}_w.grib2")
+        if w_d:
+            for lvl, arr in w_d.items():
+                fields[("pl", "w", int(lvl))] = arr
+
+        z_sfc = _get_cached_sfc_geopotential(client, target_date, chosen_run, step, f"{pref}_zsfc.grib2")
+        if z_sfc is not None:
+            fields[("sfc", "orog", None)] = z_sfc / 9.80665
+
+        sp_arr = _retrieve_sfc_arr(client, target_date, chosen_run, step, "sp", f"{pref}_sp.grib2")
+        if sp_arr is not None:
+            fields[("sfc", "sp", None)] = sp_arr
+        else:
+            msl_arr = _retrieve_sfc_arr(client, target_date, chosen_run, step, "msl", f"{pref}_msl.grib2")
+            if msl_arr is not None:
+                orog_m = (z_sfc / 9.80665) if z_sfc is not None else 0.0
+                fields[("sfc", "sp", None)] = msl_arr * np.exp(-orog_m / 8400.0)
+
+        for grib_p, out_k in [("2t", "t2m"), ("2d", "2d"), ("10u", "10u"), ("10v", "10v")]:
+            arr = _retrieve_sfc_arr(client, target_date, chosen_run, step, grib_p, f"{pref}_{out_k}.grib2")
+            if arr is not None:
+                fields[("sfc", out_k, None)] = arr
+
+        cube_coord.stage_step(step, fields)
+        fields.clear()
+        print(f"  🧊 [aifs-cube] Staged F{step:03d}", flush=True)
+        return step, "ok"
+    except Exception as e:
+        fields.clear()
+        if _is_step_unavailable_error(e):
+            if not quiet_404:
+                print(f"  ⏳ [aifs-cube] F{step:03d} not available yet", flush=True)
+            return step, "not_available"
+        print(f"  ❌ [aifs-cube] Error F{step:03d}: {e}", flush=True)
+        return step, "error"
+
+
+def run_cube_pipeline(custom_run=None, custom_date=None):
+    from cube_packer import CubeCoordinator
+
+    MODEL_NAME = "aifs"
+    CHOSEN_RUN, target_date = resolve_run_cycle(custom_run, custom_date)
+    forecast_steps = get_forecast_steps(CHOSEN_RUN)
+    print(f"🧊 [aifs-cube] Run: {CHOSEN_RUN}z on {target_date} ({len(forecast_steps)} steps)", flush=True)
+
+    client = Client(source="azure", model="aifs-single", resol="0p25")
+    tmp_root = "/tmp/aifs_cube_work"
+    if os.path.exists(tmp_root):
+        shutil.rmtree(tmp_root, ignore_errors=True)
+    os.makedirs(tmp_root, exist_ok=True)
+
+    cube_coord = CubeCoordinator(
+        model_name=MODEL_NAME,
+        target_date=target_date,
+        chosen_run=CHOSEN_RUN,
+        grid_shape=(721, 1440),
+        tmp_dir=tmp_root,
+    )
+
+    block_size = 10
+    try:
+        for b_idx, start_i in enumerate(range(0, len(forecast_steps), block_size)):
+            block_steps = forecast_steps[start_i:start_i + block_size]
+            completed = set()
+            timed_out = False
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(block_steps))) as executor:
+                futs = {
+                    executor.submit(_fetch_aifs_cube_step, client, target_date, CHOSEN_RUN, s, cube_coord, True): s
+                    for s in block_steps
+                }
+                pending = []
+                for fut in concurrent.futures.as_completed(futs):
+                    step, status = fut.result()
+                    if status == "ok":
+                        completed.add(step)
+                    elif status == "not_available":
+                        pending.append(step)
+
+            for step in sorted(pending):
+                wait_start = time.monotonic()
+                while True:
+                    _, status = _fetch_aifs_cube_step(client, target_date, CHOSEN_RUN, step, cube_coord, True)
+                    if status == "ok":
+                        completed.add(step)
+                        break
+                    elif status == "not_available":
+                        rem = STEP_WAIT_TIMEOUT_SEC - (time.monotonic() - wait_start)
+                        if rem <= 0:
+                            timed_out = True
+                            break
+                        time.sleep(min(STEP_POLL_INTERVAL_SEC, rem))
+                    else:
+                        break
+                if timed_out:
+                    break
+
+            if completed:
+                stage_dir = os.path.join(tmp_root, f"upload_b{b_idx}")
+                os.makedirs(stage_dir, exist_ok=True)
+                n_tiles = cube_coord.seal_block_into_staging(b_idx, sorted(completed), stage_dir, gzip_threads=GZIP_THREADS)
+                print(f"  📦 [aifs-cube] Sealed block b{b_idx} ({len(completed)} steps, {n_tiles} tiles)", flush=True)
+                upload_to_huggingface(stage_dir)
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+            if timed_out or len(completed) < len(block_steps):
+                break
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     target_params = []
     custom_run = None
     custom_date = None
     run_prune = True
+    cubes_only = False
 
     args = sys.argv[1:]
     i = 0
@@ -1705,9 +1836,16 @@ if __name__ == "__main__":
         elif args[i] == "--no-prune":
             run_prune = False
             i += 1
+        elif args[i] == "--cubes-only":
+            cubes_only = True
+            i += 1
         else:
             target_params.append(args[i])
             i += 1
+
+    if cubes_only:
+        run_cube_pipeline(custom_run=custom_run, custom_date=custom_date)
+        sys.exit(0)
 
     if not target_params:
         if os.path.exists(CONFIG_FILE_PATH):
